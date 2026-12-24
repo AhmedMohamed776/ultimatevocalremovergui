@@ -1,0 +1,4 @@
+# Additional dependency for the accessible wxPython interface (UVR_wx.py)
+wxPython>=4.2.0
+# Optional: enables direct NVDA/JAWS/VoiceOver speech announcements for progress/completion/errors
+# accessible_output2>=0.16

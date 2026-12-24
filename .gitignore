@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.spec
+data.pkl
+ensemble_temps/
+temp_sample_clips/
+tmp/

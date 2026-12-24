@@ -1,0 +1,216 @@
+name: Build Windows GPU (UVR Accessible)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - "UVR_wx.py"
+      - "wx_gui/**"
+      - "separate.py"
+      - "requirements_wx.txt"
+      - ".github/workflows/build-windows-gpu.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-gpu:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Free disk space on runner
+        shell: pwsh
+        run: |
+          Write-Host "Before cleanup:"
+          Get-PSDrive C | Select-Object Used, Free
+          $paths = @(
+            "C:\Android",
+            "C:\Program Files\dotnet",
+            "C:\Program Files (x86)\Android",
+            "C:\Program Files\Microsoft SDKs\Azure",
+            "C:\ghcup",
+            "C:\Strawberry",
+            "C:\tools\ghc-9.6.2",
+            "C:\hostedtoolcache\windows\CodeQL"
+          )
+          foreach ($p in $paths) {
+            if (Test-Path $p) {
+              Write-Host "Removing $p"
+              Remove-Item -Recurse -Force $p -ErrorAction SilentlyContinue
+            }
+          }
+          Write-Host "After cleanup:"
+          Get-PSDrive C | Select-Object Used, Free
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          architecture: "x64"
+
+      - name: Install Python dependencies (CUDA 11.8 GPU)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade --no-cache-dir pip setuptools wheel
+
+          # Install PyTorch CUDA 11.8 first (bundles CUDA/cuDNN DLLs in torch/lib)
+          pip install --no-cache-dir torch==2.1.2+cu118 --index-url https://download.pytorch.org/whl/cu118
+
+          # Filter out torch/onnxruntime/onnxruntime-gpu/GUI-only legacy pkgs from requirements.txt
+          $filtered = Get-Content requirements.txt | Where-Object {
+            $line = $_.Trim()
+            $line -ne "" -and
+            $line -notmatch "^(torch|onnxruntime|onnxruntime-gpu|pyglet|screeninfo|PySoundFile|numpy|cryptography|llvmlite|scipy|Pillow)([=<>!;\s]|$)"
+          }
+          $filtered | Set-Content requirements_filtered.txt
+          Write-Host "Filtered requirements:"
+          Get-Content requirements_filtered.txt
+
+          # Pin numpy 1.23.5 compatible with librosa 0.9.2, scipy 1.9.3, torch 2.1.2, and onnxruntime-gpu 1.16.3
+          pip install --no-cache-dir numpy==1.23.5 scipy==1.9.3 Pillow==9.3.0 llvmlite cryptography>=41.0.0
+          pip install --no-cache-dir -r requirements_filtered.txt
+          pip install --no-cache-dir -r requirements_wx.txt
+
+          # Optional direct NVDA/JAWS speech output helper
+          pip install --no-cache-dir accessible_output2 || Write-Host "accessible_output2 skipped"
+
+          # Ensure ONLY onnxruntime-gpu (CUDA 11.8 compatible) is installed, never CPU onnxruntime
+          pip uninstall -y onnxruntime | Out-Null
+          pip install --no-cache-dir --force-reinstall --no-deps onnxruntime-gpu==1.16.3
+          pip install --no-cache-dir coloredlogs flatbuffers packaging protobuf sympy
+
+          # Pin numpy back if any transitive dep bumped it to 2.x
+          pip install --no-cache-dir "numpy==1.23.5"
+
+          # Install PyInstaller
+          pip install --no-cache-dir "pyinstaller>=6.1.0"
+
+      - name: Verify imports before packaging
+        shell: pwsh
+        run: |
+          python -c "import torch, onnxruntime, wx, librosa, soundfile, numpy; print('torch:', torch.__version__, 'cuda build:', torch.version.cuda); print('ort:', onnxruntime.__version__, onnxruntime.get_available_providers()); print('wx:', wx.__version__); print('numpy:', numpy.__version__)"
+
+      - name: Build UVR_Accessible with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean `
+            --onedir `
+            --contents-directory "." `
+            --windowed `
+            --name "UVR_Accessible" `
+            --icon "gui_data\img\GUI-Icon.ico" `
+            --add-data "gui_data;gui_data" `
+            --add-data "lib_v5;lib_v5" `
+            --add-data "demucs;demucs" `
+            --add-data "models;models" `
+            --add-data "wx_gui;wx_gui" `
+            --add-data "separate.py;." `
+            --add-data "__version__.py;." `
+            --exclude-module tkinter `
+            --collect-data librosa `
+            --collect-all onnxruntime `
+            --collect-all resampy `
+            --collect-all samplerate `
+            --collect-all accessible_output2 `
+            --hidden-import wx.adv `
+            --hidden-import wx.lib.scrolledpanel `
+            --hidden-import scipy.signal `
+            --hidden-import sklearn.utils._typedefs `
+            --hidden-import sklearn.neighbors._partition_nodes `
+            --hidden-import soundfile `
+            --hidden-import audioread `
+            --hidden-import pydub `
+            --hidden-import onnx `
+            --hidden-import onnx2pytorch `
+            --hidden-import matchering `
+            --hidden-import pyrubberband `
+            --hidden-import einops `
+            --hidden-import julius `
+            --hidden-import diffq `
+            --hidden-import omegaconf `
+            --hidden-import ml_collections `
+            --hidden-import natsort `
+            --hidden-import cryptography.fernet `
+            --hidden-import kthread `
+            --hidden-import wget `
+            --hidden-import psutil `
+            --hidden-import playsound `
+            --hidden-import winsound `
+            --hidden-import separate `
+            --hidden-import wx_gui.main_window `
+            --hidden-import wx_gui.dialogs `
+            --hidden-import wx_gui.models `
+            --hidden-import wx_gui.widgets `
+            --hidden-import wx_gui.state `
+            --hidden-import wx_gui.accessibility `
+            --hidden-import wx_gui.config `
+            UVR_wx.py
+
+          # Clean build temp dir immediately to free disk space
+          Remove-Item -Recurse -Force build -ErrorAction SilentlyContinue
+
+      - name: Verify built GPU bundle
+        shell: pwsh
+        run: |
+          $dist = "dist\UVR_Accessible"
+          if (-not (Test-Path "$dist\UVR_Accessible.exe")) { throw "Missing UVR_Accessible.exe!" }
+          if (-not (Test-Path "$dist\torch\lib")) { throw "Missing torch\lib CUDA DLLs!" }
+          $cudaProvider = Get-ChildItem -Path $dist -Recurse -Filter "onnxruntime_providers_cuda.dll" | Select-Object -First 1
+          if (-not $cudaProvider) { throw "Missing onnxruntime_providers_cuda.dll!" }
+          Write-Host "Found exe, torch\lib, and $($cudaProvider.FullName)"
+          $sizeGB = [math]::Round(((Get-ChildItem $dist -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1GB), 2)
+          Write-Host "Total unpacked size: $sizeGB GB"
+
+      - name: Bundle FFmpeg (best effort)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $zip = "$env:TEMP\ffmpeg.zip"
+          $extract = "$env:TEMP\ffmpeg_ext"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zip -TimeoutSec 120
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $ff = Get-ChildItem -Path $extract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $fp = Get-ChildItem -Path $extract -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          if ($ff) { Copy-Item $ff.FullName "dist\UVR_Accessible\ffmpeg.exe" -Force; Write-Host "Bundled ffmpeg.exe" }
+          if ($fp) { Copy-Item $fp.FullName "dist\UVR_Accessible\ffprobe.exe" -Force; Write-Host "Bundled ffprobe.exe" }
+          Remove-Item -Force $zip -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $extract -ErrorAction SilentlyContinue
+
+      - name: Compress bundle into GitHub Release compatible 7z volume(s)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_assets | Out-Null
+          $7z = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $7z)) {
+            choco install 7zip -y
+          }
+          & $7z a -t7z -mx=3 -mmt=on -v1900m "release_assets\UVR_Accessible_Windows_GPU.7z" ".\dist\UVR_Accessible\*"
+          Get-ChildItem release_assets | Select-Object Name, @{Name="SizeMB";Expression={[math]::Round($_.Length/1MB, 1)}}
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: wx-gpu-latest
+          name: "UVR Accessible (wxPython) - Windows GPU (CUDA 11.8)"
+          body: |
+            Accessible wxPython build of Ultimate Vocal Remover v5.6 with NVIDIA CUDA 11.8 GPU support.
+            Preserves all original UI texts and backend separation engines.
+
+            ## How to run
+            1. Download all `UVR_Accessible_Windows_GPU.7z.*` files into the same folder.
+            2. Extract `UVR_Accessible_Windows_GPU.7z.001` using **7-Zip** (it automatically combines all parts if split).
+            3. Run `UVR_Accessible.exe`.
+            4. Download separation models from **Settings -> Download Center** or place them inside the `models\` folder.
+
+            ## Requirements
+            - Windows 10/11 (64-bit)
+            - NVIDIA GPU with updated drivers (CUDA 11.8 compatible)
+          prerelease: false
+          make_latest: "true"
+          files: release_assets/*
